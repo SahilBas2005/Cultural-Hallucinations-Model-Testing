@@ -1,10 +1,13 @@
 import json
 import math
+import os
+import platform
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -14,6 +17,8 @@ from pathlib import Path
 _LLAMA_CPP_TAG = "b11982"
 _LLAMA_CPP_BIN_ZIP = "llama-b11982-bin-win-cuda-12.4-x64.zip"
 _LLAMA_CPP_CUDART_ZIP = "cudart-llama-bin-win-cuda-12.4-x64.zip"
+_LLAMA_CPP_LINUX_BIN = "llama-b11982-bin-ubuntu-cuda-12.8-x64.tar.gz"
+_LLAMA_CPP_LINUX_CUDART = "cudart-llama-b11982-bin-ubuntu-cuda-12.8-x64.tar.gz"
 _LLAMA_CPP_RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{_LLAMA_CPP_TAG}"
 _LLAMA_CPP_ROOT = Path.home() / ".cache" / "navarasa" / "llama.cpp"
 _GPU_OFFLOAD_RE = re.compile(r"offloaded (\d+)/(\d+) layers to GPU", re.IGNORECASE)
@@ -49,22 +54,87 @@ def _download_file(url: str, destination: Path) -> None:
     partial.replace(destination)
 
 
+def _is_windows() -> bool:
+    return platform.system() == "Windows"
+
+
+def _server_name() -> str:
+    return "llama-server.exe" if _is_windows() else "llama-server"
+
+
+def _extract_archive(archive: Path, directory: Path) -> None:
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as handle:
+            handle.extractall(directory)
+        return
+    with tarfile.open(archive, "r:gz") as handle:
+        handle.extractall(directory)
+
+
+def _find_file(directory: Path, name: str) -> Path | None:
+    direct = directory / name
+    if direct.is_file():
+        return direct
+    matches = sorted(path for path in directory.rglob(name) if path.is_file())
+    return matches[0] if matches else None
+
+
+def _cuda_runtime_ready(directory: Path) -> bool:
+    if _is_windows():
+        return bool(list(directory.glob("cudart64_*.dll")))
+    return bool(list(directory.rglob("libcudart.so*")))
+
+
 def _llama_cpp_dir() -> Path:
     directory = _LLAMA_CPP_ROOT / _LLAMA_CPP_TAG
-    server = directory / "llama-server.exe"
-    runtime = list(directory.glob("cudart64_*.dll"))
-    if server.is_file() and runtime:
+    if _find_file(directory, _server_name()) and _cuda_runtime_ready(directory):
         return directory
 
     directory.mkdir(parents=True, exist_ok=True)
-    for name in (_LLAMA_CPP_BIN_ZIP, _LLAMA_CPP_CUDART_ZIP):
+    archives = (
+        (_LLAMA_CPP_BIN_ZIP, _LLAMA_CPP_CUDART_ZIP)
+        if _is_windows()
+        else (_LLAMA_CPP_LINUX_BIN, _LLAMA_CPP_LINUX_CUDART)
+    )
+    for name in archives:
         archive = directory / name
         _download_file(f"{_LLAMA_CPP_RELEASE}/{name}", archive)
-        with zipfile.ZipFile(archive) as handle:
-            handle.extractall(directory)
-    if not server.is_file() or not list(directory.glob("cudart64_*.dll")):
+        _extract_archive(archive, directory)
+    server = _find_file(directory, _server_name())
+    if server is None or not _cuda_runtime_ready(directory):
         raise RuntimeError(f"CUDA llama.cpp build is incomplete in {directory}")
+    if not _is_windows():
+        server.chmod(server.stat().st_mode | 0o755)
     return directory
+
+
+def _llama_server_bin() -> Path:
+    server = _find_file(_llama_cpp_dir(), _server_name())
+    if server is None:
+        raise RuntimeError("llama-server is missing after the CUDA build was unpacked")
+    return server
+
+
+def _llama_server_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if _is_windows():
+        return env
+    directory = _llama_cpp_dir()
+    folders: list[str] = []
+    for pattern in ("libcudart.so*", "libggml*.so*", "libllama.so*"):
+        for path in directory.rglob(pattern):
+            folder = str(path.parent)
+            if folder not in folders:
+                folders.append(folder)
+    server = _llama_server_bin()
+    server_dir = str(server.parent)
+    if server_dir not in folders:
+        folders.insert(0, server_dir)
+    previous = env.get("LD_LIBRARY_PATH")
+    if previous:
+        folders.append(previous)
+    env["LD_LIBRARY_PATH"] = ":".join(folders)
+    return env
 
 
 def _free_port() -> int:
@@ -278,7 +348,12 @@ def _max_tokens(external_CoT: bool) -> int:
 
 
 def _completion_timeout(external_CoT: bool) -> int:
-    return 900 if external_CoT else 180
+    # llama.cpp sends nothing until the reply is finished, so this is the whole
+    # wait. A chain-of-thought reply may use all 4096 tokens. At about 1 token
+    # per second that takes just over an hour.
+    if external_CoT:
+        return _max_tokens(True) + 600
+    return 180
 
 
 def _generation_record(url: str, messages: list[dict], choice: dict, timeout: float) -> dict:

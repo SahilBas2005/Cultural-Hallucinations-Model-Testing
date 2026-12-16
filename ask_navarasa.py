@@ -6,8 +6,9 @@ from llama_server import (
     _completion_timeout,
     _free_port,
     _generation_record,
-    _llama_cpp_dir,
     _llama_post,
+    _llama_server_bin,
+    _llama_server_env,
     _max_tokens,
     _test_model_attr,
     _wait_for_server,
@@ -28,6 +29,13 @@ _NAVARASA_CHAT_TEMPLATE = (
     "{% endfor %}"
 )
 _navarasa_server_state: dict = {"process": None, "url": None}
+# Penalize tokens from the last 128, and add a frequency penalty so a
+# repeated word stops winning at temperature 0.
+_REPETITION_PENALTY = {
+    "repeat_last_n": 128,
+    "repeat_penalty": 1.15,
+    "frequency_penalty": 0.5,
+}
 
 
 def _navarasa_model_path() -> str:
@@ -52,14 +60,15 @@ def _navarasa_server() -> str:
     if process is not None and process.poll() is None:
         return _navarasa_server_state["url"]
 
-    bin_dir = _llama_cpp_dir()
+    server_bin = _llama_server_bin()
+    bin_dir = server_bin.parent
     template_path = _NAVARASA_CACHE / "navarasa-chat-template.jinja"
     template_path.write_text(_NAVARASA_CHAT_TEMPLATE, encoding="utf-8")
     log_path = _NAVARASA_CACHE / "llama-server.log"
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
     command = [
-        str(bin_dir / "llama-server.exe"),
+        str(server_bin),
         "--model",
         _navarasa_model_path(),
         "--n-gpu-layers",
@@ -102,6 +111,7 @@ def _navarasa_server() -> str:
     process = subprocess.Popen(
         command,
         cwd=bin_dir,
+        env=_llama_server_env(),
         stdout=error_handle,
         stderr=subprocess.STDOUT,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -129,6 +139,7 @@ def _navarasa_completion(url: str, prompt: str, temperature: float, external_CoT
             "messages": messages,
             "temperature": temperature,
             "max_tokens": _max_tokens(external_CoT),
+            **_REPETITION_PENALTY,
             "stop": ["### Instruction:"],
             "logprobs": True,
             "top_logprobs": TOP_LOGPROBS,

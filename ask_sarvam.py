@@ -9,8 +9,9 @@ from llama_server import (
     _completion_timeout,
     _free_port,
     _generation_record,
-    _llama_cpp_dir,
     _llama_post,
+    _llama_server_bin,
+    _llama_server_env,
     _max_tokens,
     _read_text,
     _test_model_attr,
@@ -66,13 +67,14 @@ def _sarvam_server() -> str:
     if process is not None and process.poll() is None:
         return _sarvam_server_state["url"]
 
-    bin_dir = _llama_cpp_dir()
+    server_bin = _llama_server_bin()
+    bin_dir = server_bin.parent
     _SARVAM_CACHE.mkdir(parents=True, exist_ok=True)
     log_path = _SARVAM_CACHE / "llama-server.log"
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
     command = [
-        str(bin_dir / "llama-server.exe"),
+        str(server_bin),
         "--model",
         _sarvam_model_path(),
         "--fit",
@@ -113,6 +115,7 @@ def _sarvam_server() -> str:
     process = subprocess.Popen(
         command,
         cwd=bin_dir,
+        env=_llama_server_env(),
         stdout=error_handle,
         stderr=subprocess.STDOUT,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

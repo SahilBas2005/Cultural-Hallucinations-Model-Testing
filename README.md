@@ -28,7 +28,7 @@ From this folder:
 ```
 python test_model.py navarasa gujarati
 python test_model.py param all
-python test_model.py sarvam urdu english
+python test_model.py sarvam urdu
 ```
 
 The included ask files download a GGUF from Hugging Face and start llama.cpp on the local GPU. That path needs `pandas`, `openpyxl`, and `huggingface_hub`, plus a CUDA GPU. A new ask file can call a different backend and only needs whatever that backend requires.
@@ -72,14 +72,14 @@ Examples: `Gujarati_IndicMCQ [English].xlsx` and `Gujarati_IndicMCQ [Gujarati].x
 | Set | Columns that are read |
 |---|---|
 | MCQ | `Question`, `Option A`, `Option B`, `Option C`, `Correct Answer`, `Domain` |
-| WikiQA | `Question`, `Answer`, `Domain` |
+| WikiQA | `Question`, `Answer`, `Domain`, `Wikipedia_context`. Each context cell is a stringified list of links. A link is kept as its URL, or as `label: url` when the markdown label is a title. |
 | NonExi | `Question`, `Domain`. The reference answer is always `No Information Available`. |
 
 English and native workbooks for the same language and set are paired by row number. A missing workbook is skipped, and that side of the run is skipped with it. If both exist and the row counts differ, the run stops.
 
-The languages the command line accepts are Gujarati, Marathi, Punjabi, Telugu, and Urdu. Add a name to `_LANGUAGES` at the top of `test_model.py` to accept another one, and add matching files under `raw/`.
+The languages the command line accepts are Bengali, Gujarati, Malayalam, Marathi, Punjabi, Telugu, and Urdu. Add a name to `_LANGUAGES` at the top of `test_model.py` to accept another one, and add matching files under `raw/`.
 
-Prompt text is the four constants at the top of `test_model.py`. MCQ rows use the MCQ prompts. NonExi, WikiQA, and the combined set use the QA prompts.
+Prompt text is the constants at the top of `test_model.py`. MCQ rows use the MCQ prompts. WikiQA rows use the WikiQA prompts, which include the parsed `Wikipedia_context`. Chain-of-thought WikiQA uses the WikiQA CoT prompt. NonExi and the combined set use the QA prompts.
 
 ## Command line
 
@@ -89,7 +89,7 @@ python test_model.py <model> <language>
 
 `model` chooses which ask function runs. The current names are `param`, `sarvam`, and `navarasa`. Matching is case-insensitive. Each name also selects the output folder registered next to that function in `_MODEL_RUNNERS`.
 
-`language` is one language, or `all`. `all` runs Gujarati, Marathi, Punjabi, Telugu, and Urdu in that order. The active language is stored in `LANGUAGE` and is used in the CSV file name.
+`language` is one language, or `all`. `all` runs Bengali, Gujarati, Malayalam, Marathi, Punjabi, Telugu, and Urdu in that order. The active language is stored in `LANGUAGE` and is used in the CSV file name.
 
 ## Changing `generate_outputs`
 
@@ -107,9 +107,9 @@ run(rows, native, external_CoT, temperature, temperature_folder=False)
 | `temperature` | Value passed through to the ask function. |
 | `temperature_folder` | Leave it off to keep the CSV in the language and prompt folder. Pass `True` to add a `Temperature (value)` subfolder. |
 
-A call is skipped when that set has no questions on the chosen side.
+A call is skipped when that set has no questions on the chosen side, or when that CSV already exists. Delete the file to generate it again.
 
-The current function writes NonExi and MCQ in both languages, with and without chain-of-thought, then WikiQA and `both` in both languages as zero-shot only. Temperature is `0`, and the temperature folder is left off.
+The current function writes WikiQA in both languages, zero-shot only. Temperature is `0`, and the temperature folder is left off.
 
 Files land under the model folder chosen by `_MODEL_RUNNERS`:
 
@@ -147,7 +147,7 @@ def ask_example(rows, native, external_CoT, temperature):
     return outputs
 ```
 
-`get_prompt(row, native, external_CoT)` returns the MCQ or QA prompt for that row. Return one record per input row, in the same order. Each record is a dict:
+`get_prompt(row, native, external_CoT)` returns the MCQ, WikiQA, or QA prompt for that row. Return one record per input row, in the same order. Each record is a dict:
 
 | Key | Value |
 |---|---|

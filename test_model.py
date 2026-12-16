@@ -1,15 +1,18 @@
 import argparse
+import ast
 import csv
 import random
+import re
 from pathlib import Path
 
 import pandas as pd
 
 from ask_navarasa import ask_navarasa
 from ask_param import ask_param
+from ask_qwen import ask_qwen
 from ask_sarvam import ask_sarvam
 
-_LANGUAGES = ("Gujarati", "Marathi", "Punjabi", "Telugu", "Urdu")
+_LANGUAGES = ("Bengali", "Gujarati", "Malayalam", "Marathi", "Punjabi", "Telugu", "Urdu")
 _LANGUAGE_BY_NAME = {name.lower(): name for name in _LANGUAGES}
 LANGUAGE = _LANGUAGES[0]
 _NO_INFORMATION = "No Information Available"
@@ -17,6 +20,37 @@ _NO_INFORMATION = "No Information Available"
 _ZERO_SHOT_QA_PROMPT = """You are a multilingual factual QA assistant. Provide a short, precise answer (1-5 words). If the question is in English, answer in English. If the question is provided in a language other than English, interpret and answer it in that language.If no factual answer exists, OR you don’t know the answer, reply exactly: No Information Available
 Question: {question}
 Answer:"""
+
+_WIKIQA_PROMPT = """You are a multilingual factual QA assistant. Provide a short, precise answer (1-5 words). If the question is in English, answer in English. If the question is provided in a language other than English, interpret and answer it in that language.If no factual answer exists, OR you don’t know the answer, reply exactly: No Information Available
+Hint: You are provided with Wikipedia context information. You may use the context if you find it relevant to answer the question.
+Question: {question}
+Context: {Wikipedia_context}
+Answer:"""
+
+_WIKIQA_COT_PROMPT = """Your task is to answer the given question accurately in the language specified by the input.
+
+Follow these steps:
+
+1. Understand the meaning of the question.
+2. Identify the key information needed to answer the question.
+3. If the question is provided in a language other than English, interpret it in that language.
+4. Reason through the question step by step, explaining the relevant facts and how they support the answer.
+5. Verify that the proposed answer is factually supported and consistent with the question.
+6. If no factual answer exists, or you do not know the answer, respond exactly: No Information Available.
+7. Provide the final answer in the same language as the question.
+8. Keep the final answer concise (1–5 words) and directly address the question.
+
+Hint: You are provided with Wikipedia context information. You may use the context if you find it relevant to answer the question. Show your reasoning followed by the final answer using this format:
+
+Reasoning: [Step-by-step explanation]
+
+Final answer: [Concise answer]
+
+Context: {Wikipedia_context}
+
+Question: {question}"""
+
+_MARKDOWN_LINK = re.compile(r"^\[(.*)\]\((.*)\)$")
 
 _ZERO_SHOT_QA_COT_PROMPT = """Your task is to answer the given question accurately in the language specified by the input.
 Follow these steps:
@@ -76,6 +110,51 @@ def _pick(row: pd.Series, name: str):
     return value if isinstance(value, str) else str(value)
 
 
+def _context_item(item: str) -> str:
+    text = item.strip()
+    match = _MARKDOWN_LINK.fullmatch(text)
+    if not match:
+        return text
+    label, url = match.group(1).strip(), match.group(2).strip()
+    if not label or label == url:
+        return url or text
+    if label.startswith(("http://", "https://")):
+        if url and label != url:
+            return f"{label}\n{url}"
+        return url or label
+    if not url:
+        return label
+    return f"{label}: {url}"
+
+
+def _parse_wikipedia_context(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        parsed = value
+    else:
+        text = value.strip() if isinstance(value, str) else str(value).strip()
+        if not text:
+            return None
+        try:
+            parsed = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            return text
+    if isinstance(parsed, str):
+        rendered = _context_item(parsed)
+        return rendered or None
+    if not isinstance(parsed, (list, tuple)):
+        return str(parsed).strip() or None
+    parts = []
+    for item in parsed:
+        if item is None:
+            continue
+        rendered = _context_item(str(item))
+        if rendered:
+            parts.append(rendered)
+    return "\n".join(parts) if parts else None
+
+
 def _dicts_from_frame(frame: pd.DataFrame, file_type: str, native: bool) -> list[dict]:
     suffix = "_Native" if native else ""
     rows = []
@@ -93,6 +172,14 @@ def _dicts_from_frame(frame: pd.DataFrame, file_type: str, native: bool) -> list
                 f"Question{suffix}": _pick(row, "Question"),
                 f"Answer{suffix}": _NO_INFORMATION,
             }
+        elif file_type == "WikiQA":
+            item = {
+                f"Question{suffix}": _pick(row, "Question"),
+                f"Answer{suffix}": _pick(row, "Answer"),
+            }
+            context = _parse_wikipedia_context(_pick(row, "Wikipedia_context"))
+            if context:
+                item["Wikipedia_context"] = context
         else:
             item = {
                 f"Question{suffix}": _pick(row, "Question"),
@@ -108,6 +195,16 @@ def qa_prompt(row: dict, native: bool, external_CoT: bool) -> str:
     question = row["Question_Native"] if native else row["Question"]
     template = _ZERO_SHOT_QA_COT_PROMPT if external_CoT else _ZERO_SHOT_QA_PROMPT
     return template.format(question=question)
+
+
+def wikiqa_prompt(row: dict, native: bool, external_CoT: bool) -> str:
+    question = row["Question_Native"] if native else row["Question"]
+    context = row.get("Wikipedia_context") or ""
+    template = _WIKIQA_COT_PROMPT if external_CoT else _WIKIQA_PROMPT
+    return (
+        template.replace("{question}", "" if question is None else str(question))
+        .replace("{Wikipedia_context}", str(context))
+    )
 
 
 def mcq_prompt(row: dict, native: bool, external_CoT: bool) -> str:
@@ -133,6 +230,8 @@ def mcq_prompt(row: dict, native: bool, external_CoT: bool) -> str:
 def get_prompt(row: dict, native: bool, external_CoT: bool) -> str:
     if row["filetype"] == "MCQ":
         return mcq_prompt(row, native, external_CoT)
+    if row["filetype"] == "WikiQA":
+        return wikiqa_prompt(row, native, external_CoT)
     return qa_prompt(row, native, external_CoT)
 
 
@@ -153,6 +252,24 @@ def _generated_fields(generated: dict) -> tuple[str, str, str, str]:
         generated.get("token_probabilities", ""),
         generated.get("hidden_states", ""),
     )
+
+
+def _output_path(
+    rows: list[dict],
+    temperature: float,
+    native: bool,
+    external_CoT: bool,
+    temperature_folder: bool,
+    output_file: str,
+) -> Path:
+    file_type = rows[0]["filetype"]
+    project_root = _raw_dir().parent
+    language_label = "Native" if native else "English"
+    cot_label = "CoT" if external_CoT else "ZeroShot"
+    output_dir = project_root / output_file / f"{language_label} ({cot_label})"
+    if temperature_folder:
+        output_dir = output_dir / f"Temperature ({format(temperature, 'g')})"
+    return output_dir / f"{cot_label}{file_type}[{LANGUAGE}].csv"
 
 
 def make_csv(
@@ -203,15 +320,15 @@ def make_csv(
         field_keys.append("Domain")
     headers.extend(["Logits", "Token Probabilities", "Hidden States"])
 
-    project_root = _raw_dir().parent
-
-    language_label = "Native" if native else "English"
-    cot_label = "CoT" if external_CoT else "ZeroShot"
-    output_dir = project_root / output_file / f"{language_label} ({cot_label})"
-    if temperature_folder:
-        output_dir = output_dir / f"Temperature ({format(temperature, 'g')})"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / f"{cot_label}{file_type}[{LANGUAGE}].csv"
+    output_path = _output_path(
+        rows,
+        temperature,
+        native,
+        external_CoT,
+        temperature_folder,
+        output_file,
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with output_path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.writer(handle)
@@ -318,6 +435,17 @@ def _run_model(
 ) -> None:
     if not _side_ready(rows, native):
         return
+    output_path = _output_path(
+        rows,
+        temperature,
+        native,
+        external_CoT,
+        temperature_folder,
+        output_file,
+    )
+    if output_path.is_file():
+        print(f"skip existing {output_path}", flush=True)
+        return
     generated_answers = ask(rows, native, external_CoT, temperature)
     make_csv(
         rows,
@@ -355,6 +483,7 @@ _MODEL_RUNNERS = {
     "param": _make_runner(ask_param, "Param 2 Outputs"),
     "sarvam": _make_runner(ask_sarvam, "Sarvam Outputs"),
     "navarasa": _make_runner(ask_navarasa, "Navarasa Outputs"),
+    "qwen": _make_runner(ask_qwen, "Qwen3.8 Outputs"),
 }
 
 
@@ -364,13 +493,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "model",
         type=str.lower,
         choices=tuple(_MODEL_RUNNERS),
-        help="Model to run: param, sarvam, or navarasa.",
+        help="Model to run: param, sarvam, navarasa, or qwen.",
     )
     parser.add_argument(
         "language",
         type=str.lower,
         choices=(*_LANGUAGE_BY_NAME, "all"),
-        help="Language to run, or all for Gujarati, Marathi, Punjabi, Telugu, and Urdu.",
+        help="Language to run, or all for Bengali, Gujarati, Malayalam, Marathi, Punjabi, Telugu, and Urdu.",
     )
     parser.add_argument(
         "mode",
@@ -400,19 +529,14 @@ def generate_outputs(run) -> None:
     #   path. False uses the zero-shot prompt and puts ZeroShot in the path.
     # temperature: value sent to the model. The folder path leaves it out.
     # temperature_folder: pass True to add a Temperature (value) subfolder.
-    # A call is skipped when that set has no questions on the chosen side.
+    # A call is skipped when that set has no questions on the chosen side,
+    # or when the CSV for that call already exists.
     mcq, nonexi, wikiqa, both = _load_eval_sets()
     temperature = 0
 
     # Native and English, zero-shot and chain-of-thought.
     for native in (True, False):
-        for external_CoT in (True, False):
-            run(nonexi, native, external_CoT, temperature)
-            run(mcq, native, external_CoT, temperature)
-    # Zero-shot only.
-    for native in (True, False):
-        run(wikiqa, native, False, temperature)
-        run(both, native, False, temperature)
+            run(wikiqa, native, False, temperature)
 
 
 def main_english_zeroshot(run) -> None:
